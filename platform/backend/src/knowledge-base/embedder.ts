@@ -1,6 +1,7 @@
 import { addNomicTaskPrefix, EMBEDDING_BATCH_SIZE } from "@shared";
 import logger from "@/logging";
 import { KbChunkModel, KbDocumentModel } from "@/models";
+import type { EmbeddingErrorCode } from "@/types";
 import {
   callEmbedding,
   type EmbeddingApiResponse,
@@ -81,6 +82,7 @@ class EmbeddingService {
 
       await KbDocumentModel.update(documentId, {
         embeddingStatus: "completed",
+        embeddingError: null,
         chunkCount: chunks.length,
       });
 
@@ -91,6 +93,7 @@ class EmbeddingService {
     } catch (error) {
       await KbDocumentModel.update(documentId, {
         embeddingStatus: "failed",
+        embeddingError: classifyEmbeddingError(error),
       });
       logger.error(
         {
@@ -151,6 +154,7 @@ class EmbeddingService {
 
       await KbDocumentModel.update(documentId, {
         embeddingStatus: "processing",
+        embeddingError: null,
       });
 
       const chunks = await KbChunkModel.findByDocument(documentId);
@@ -158,6 +162,7 @@ class EmbeddingService {
       if (chunks.length === 0) {
         await KbDocumentModel.update(documentId, {
           embeddingStatus: "completed",
+          embeddingError: null,
           chunkCount: 0,
         });
         continue;
@@ -187,6 +192,7 @@ class EmbeddingService {
       for (const { documentId } of docChunkMap) {
         await KbDocumentModel.update(documentId, {
           embeddingStatus: "pending",
+          embeddingError: null,
         });
       }
       return;
@@ -195,6 +201,7 @@ class EmbeddingService {
     const ctx = orgConfig.config;
     const embeddingResults = new Map<string, number[]>();
     const failedChunkIds = new Set<string>();
+    const failedChunkErrors = new Map<string, EmbeddingErrorCode>();
 
     for (let i = 0; i < allChunks.length; i += EMBEDDING_BATCH_SIZE) {
       const batch = allChunks.slice(i, i + EMBEDDING_BATCH_SIZE);
@@ -223,6 +230,7 @@ class EmbeddingService {
         );
         for (const chunk of batch) {
           failedChunkIds.add(chunk.chunkId);
+          failedChunkErrors.set(chunk.chunkId, classifyEmbeddingError(error));
         }
       }
     }
@@ -238,8 +246,14 @@ class EmbeddingService {
     for (const { documentId, chunkIds, chunkCount } of docChunkMap) {
       const anyFailed = chunkIds.some((id) => failedChunkIds.has(id));
       if (anyFailed) {
+        const embeddingError =
+          chunkIds
+            .map((id) => failedChunkErrors.get(id))
+            .find((error): error is EmbeddingErrorCode => Boolean(error)) ??
+          "unknown";
         await KbDocumentModel.update(documentId, {
           embeddingStatus: "failed",
+          embeddingError,
         });
         logger.error(
           { documentId, runId: connectorRunId },
@@ -248,6 +262,7 @@ class EmbeddingService {
       } else {
         await KbDocumentModel.update(documentId, {
           embeddingStatus: "completed",
+          embeddingError: null,
           chunkCount,
         });
         logger.info(
@@ -319,6 +334,50 @@ class EmbeddingService {
 export const embeddingService = new EmbeddingService();
 
 // ===== Internal helpers =====
+
+function classifyEmbeddingError(error: unknown): EmbeddingErrorCode {
+  const status =
+    typeof error === "object" && error !== null && "status" in error
+      ? Number((error as { status?: unknown }).status)
+      : undefined;
+  const message =
+    error instanceof Error ? error.message.toLowerCase() : String(error);
+
+  if (status === 429) return "rate_limited";
+  if (status === 401 || status === 403) return "api_key_error";
+  if (status === 404) return "model_not_found";
+  if (status !== undefined && status >= 500) return "api_server_error";
+
+  if (
+    message.includes("dimension") ||
+    message.includes("vector dimensions") ||
+    message.includes("expected") ||
+    message.includes("embedding api returned")
+  ) {
+    return "dimensions_mismatch";
+  }
+
+  if (
+    message.includes("do not support image") ||
+    message.includes("unsupported")
+  ) {
+    return "unsupported_input";
+  }
+
+  if (
+    message.includes("api key") ||
+    message.includes("unauthorized") ||
+    message.includes("forbidden")
+  ) {
+    return "api_key_error";
+  }
+
+  if (message.includes("model") && message.includes("not found")) {
+    return "model_not_found";
+  }
+
+  return "unknown";
+}
 
 /**
  * Convert a raw chunk content string to an EmbeddingInput.

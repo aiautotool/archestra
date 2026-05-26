@@ -37,10 +37,12 @@ function FileStatusBadge({
   processingStatus,
   embeddingStatus,
   processingError,
+  embeddingError,
 }: {
   processingStatus?: string;
   embeddingStatus: string;
   processingError?: string | null;
+  embeddingError?: string | null;
 }) {
   if (processingStatus && processingStatus !== "completed") {
     const variants = {
@@ -95,7 +97,7 @@ function FileStatusBadge({
     failed: "Failed",
   };
 
-  return (
+  const badge = (
     <Badge
       variant={
         variants[embeddingStatus as keyof typeof variants] ?? "secondary"
@@ -107,6 +109,17 @@ function FileStatusBadge({
       )}
       {labels[embeddingStatus as keyof typeof labels] ?? embeddingStatus}
     </Badge>
+  );
+
+  if (embeddingStatus !== "failed") return badge;
+
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{badge}</TooltipTrigger>
+      <TooltipContent>
+        {getEmbeddingErrorMessage(embeddingError)}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 
@@ -125,8 +138,28 @@ function FileStatusCell({
       processingStatus={current.processingStatus}
       embeddingStatus={current.embeddingStatus}
       processingError={current.processingError}
+      embeddingError={current.embeddingError}
     />
   );
+}
+
+function getEmbeddingErrorMessage(error?: string | null): string {
+  switch (error) {
+    case "rate_limited":
+      return "Embedding provider rate limit reached. Try again later.";
+    case "api_key_error":
+      return "Embedding provider rejected the API key or permissions.";
+    case "model_not_found":
+      return "Configured embedding model was not found by the provider.";
+    case "api_server_error":
+      return "Embedding provider returned a server error.";
+    case "dimensions_mismatch":
+      return "Embedding dimensions do not match the configured vector storage.";
+    case "unsupported_input":
+      return "The configured embedding model does not support this file content.";
+    default:
+      return "Embedding failed. Check the embedding model and provider configuration.";
+  }
 }
 
 function DeleteFileButton({
